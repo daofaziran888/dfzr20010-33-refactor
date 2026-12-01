@@ -174,17 +174,133 @@ class Store:
                 not_ready.append(f"器材「{name}」尚未确认")
         return len(not_ready) == 0, not_ready
 
-    def check_team_roster_reviewed(self, team_name: str) -> tuple[bool, str]:
-        """校验代表队名册是否已审核。"""
+    def resolve_team_roster(
+        self, team_name: str, roster_id: int | None = None
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """按名册编号或代表队名称定位唯一源队。
+
+        同名名册可能分属不同组别，因此优先按名册编号区分；未提供编号时沿用
+        名称匹配，并在名称对应多支源队时提示歧义。返回 (名册, 错误信息)。
+        """
+        name = (team_name or "").strip()
         rosters = self.cross_read("team_roster")
-        roster = next(
-            (r for r in rosters if r.get("代表队名称") == team_name), None
-        )
-        if roster is None:
-            return False, f"代表队「{team_name}」不存在"
+        if roster_id is not None:
+            roster = next((r for r in rosters if int(r.get("id", 0)) == int(roster_id)), None)
+            if roster is None:
+                return None, f"代表队名册 {roster_id} 不存在"
+            if name and (roster.get("代表队名称") or "").strip() != name:
+                return None, f"名册 {roster_id} 不属于代表队「{name}」"
+            return roster, None
+        if not name:
+            return None, "未提供代表队名称或名册编号"
+        matches = [r for r in rosters if (r.get("代表队名称") or "").strip() == name]
+        if not matches:
+            return None, f"代表队「{name}」不存在"
+        if len(matches) > 1:
+            ids = "、".join(str(int(r.get("id", 0))) for r in matches)
+            return None, f"代表队「{name}」存在同名名册（编号 {ids}），请提供名册编号区分源队"
+        return matches[0], None
+
+    def check_team_roster_reviewed(self, team_name: str) -> tuple[bool, str]:
+        """校验代表队名册是否已审核（保留原名称入口与反馈口径）。"""
+        roster, error = self.resolve_team_roster(team_name)
+        if error:
+            return False, error
         if roster.get("status") != "已确认":
             return False, f"代表队「{team_name}」名册尚未审核"
         return True, "名册已审核"
+
+    def find_rosters_by_name(self, team_name: str) -> list[dict[str, Any]]:
+        """返回与名称匹配的全部名册，供同名场景与历史归队追溯使用。"""
+        name = (team_name or "").strip()
+        if not name:
+            return []
+        rosters = self.cross_read("team_roster")
+        return [r for r in rosters if (r.get("代表队名称") or "").strip() == name]
+
+    def team_member_rows(self, roster: dict[str, Any]) -> list[dict[str, Any]]:
+        """代表队人数核对的唯一取数规则。
+
+        已显式关联名册编号的运动员按源队归属；历史上仅记录队名、无法仅凭名称
+        判断归队的记录继续按名称匹配，以保留追溯能力（同名多队时各源队都可
+        追溯到这些记录）。草稿等各状态成员一律计入，沿用既有口径。
+        """
+        roster_id = int(roster.get("id", 0))
+        team_name = (roster.get("代表队名称") or "").strip()
+        members: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for athlete in self.cross_read("athlete"):
+            linked = athlete.get("名册编号")
+            if linked is not None:
+                belongs = str(linked).strip() == str(roster_id)
+            else:
+                belongs = (athlete.get("所属队伍") or "").strip() == team_name
+            if not belongs:
+                continue
+            athlete_id = int(athlete.get("id", 0))
+            if athlete_id in seen:
+                continue
+            seen.add(athlete_id)
+            members.append(athlete)
+        return members
+
+    def count_athletes_by_team(self, team_id: int) -> int:
+        """统计某代表队下的运动员总数（共享计数规则，含草稿成员）。"""
+        roster = next(
+            (r for r in self.cross_read("team_roster") if int(r.get("id", 0)) == int(team_id)),
+            None,
+        )
+        if roster is None:
+            return 0
+        return len(self.team_member_rows(roster))
+
+    def list_roster_reviews(self, roster_id: int | None = None) -> list[dict[str, Any]]:
+        """读取名册审核回执；可按名册编号过滤。"""
+        reviews = self.cross_read("roster_review")
+        if roster_id is None:
+            return reviews
+        return [r for r in reviews if int(r.get("名册编号", 0)) == int(roster_id)]
+
+    def active_roster_review(self, roster_id: int) -> dict[str, Any] | None:
+        """返回某源队当前有效的审核回执（被接续的历史回执不再有效）。"""
+        reviews = self.list_roster_reviews(roster_id)
+        active = [r for r in reviews if r.get("回执状态") == "有效"]
+        if not active:
+            return None
+        return max(active, key=lambda r: int(r.get("id", 0)))
+
+    def record_roster_review(self, roster: dict[str, Any]) -> dict[str, Any]:
+        """审核通过时固化一次回执：成员集合与参赛人数一致，之后不再被改写。
+
+        同一源队再次审核会把既有有效回执标记为「已接续」并生成新回执；历史
+        回执（含其成员集合与参赛人数）原样保留用于追溯。
+        """
+        from datetime import datetime
+
+        roster_id = int(roster.get("id", 0))
+        members = self.team_member_rows(roster)
+        with self.edit("roster_review"):
+            reviews = self.rows("roster_review")
+            for review in reviews:
+                if (
+                    int(review.get("名册编号", 0)) == roster_id
+                    and review.get("回执状态") == "有效"
+                ):
+                    review["回执状态"] = "已接续"
+            next_id = max((int(r.get("id", 0)) for r in reviews), default=0) + 1
+            receipt = {
+                "id": next_id,
+                "名册编号": roster_id,
+                "代表队名称": roster.get("代表队名称"),
+                "成员编号": [int(m.get("id", 0)) for m in members],
+                "成员姓名": [m.get("姓名", "") for m in members],
+                "参赛人数": len(members),
+                "回执状态": "有效",
+                "审核时间": datetime.now().isoformat(timespec="seconds"),
+            }
+            reviews.append(receipt)
+        return receipt
+
 
     def find_slots_by_time(self, venue_id: int | None, time_str: str) -> list[dict[str, Any]]:
         """按场地和时间段查找所有场次记录，用于冲突检测。"""
@@ -204,16 +320,6 @@ class Store:
                     continue
             results.append(m)
         return results
-
-    def count_athletes_by_team(self, team_id: int) -> int:
-        """统计某代表队下的运动员总数。"""
-        rosters = self.cross_read("team_roster")
-        team = next((r for r in rosters if r.get("id") == team_id), None)
-        if team is None:
-            return 0
-        team_name = (team.get("代表队名称") or "").strip()
-        athletes = self.cross_read("athlete")
-        return sum(1 for a in athletes if (a.get("所属队伍") or "").strip() == team_name)
 
     def get_scores_for_match(self, match_id: int) -> list[dict[str, Any]]:
         """获取指定场次下所有已确认的成绩记录。"""

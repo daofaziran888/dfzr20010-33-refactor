@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 SEED_ROWS: dict[str, list[dict[str, Any]]] = {
+    "roster_review": [],
     "sport_event": [
         {"id": 1, "status": "已确认", "pending": False, "abnormal": False,
          "项目名称": "男子100米", "组别分类": "成年组",
